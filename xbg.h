@@ -11,11 +11,13 @@
 #endif
 
 // not exposing as its a static lib anyway
+// EXTERN_C XBG_API
 
 HRESULT WriteTGAFile(const char* strFileName, VOID* pBits, DWORD dwWidth, DWORD dwHeight);
-//EXTERN_C XBG_API HRESULT WriteTGABuffer(VOID* pBits, DWORD dwWidth, DWORD dwHeight);
-
-HRESULT ReadXDSFile(const char* strFileName);
-//EXTERN_C XBG_API HRESULT ReadXDSBuffer(void* pData, size_t size);
+HRESULT WriteTGABuffer(VOID* pBits, DWORD dwWidth, DWORD dwHeight, BYTE** oData, int* oSize);
+HRESULT CreateXDSFile(const char* strFileName, BYTE** oData, int* oSize);
+HRESULT CreateXDSBuffer(VOID* data, int* size);
+HRESULT Convert(VOID* inputData, int inputSize, const char* outputData);
+VOID ReleaseXDS(VOID* data);
 
 #endif //XBG_H

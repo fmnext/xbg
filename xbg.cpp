@@ -2,9 +2,6 @@
 #include "xbg.h"
 #include <stdio.h>
 #include <memory>
-#include <fstream>
-#include <vector>
-#include <filesystem>
 #include "d3d9.h"      // Note: make sure this is the Xbox 360 flavor of D3D9.h!
 #include "xgraphics.h"
 #include "d3dx9math.h"
@@ -224,7 +221,7 @@ HRESULT WriteTGAFile(const char* strFileName, VOID* pBits, DWORD dwWidth, DWORD 
 	return S_OK;
 }
 
-HRESULT WriteTGABuffer(VOID* pBits, DWORD dwWidth, DWORD dwHeight)
+HRESULT WriteTGABuffer(VOID* pBits, DWORD dwWidth, DWORD dwHeight, BYTE** oData, int* oSize)
 {
 	return E_NOTIMPL;
 }
@@ -246,16 +243,11 @@ struct XDS_RESOURCE
 	int32_t strName[7] = { 0, 0, 0, 0, 0, 0, 0 };
 };
 
-HRESULT ReadXDSBuffer(void* pData, size_t size)
-{
-	return E_NOTIMPL;
-}
-
 //--------------------------------------------------------------------------------------
 // Name: Create
 // Desc: Loads first texture resource from the given XDS file data.
 //--------------------------------------------------------------------------------------
-void Convert(BYTE* inputData, int inputSize, std::filesystem::path& outputData)
+HRESULT Convert(VOID* inputData, int inputSize, const char* outputData)
 {
 	if (D3DInitializeHeap())
 	{
@@ -264,11 +256,12 @@ void Convert(BYTE* inputData, int inputSize, std::filesystem::path& outputData)
 	}
 
 	// Compute memory requirements
-	BYTE* pVidMemData = (BYTE*)(inputData + 0x64);
+	BYTE* pVidMemData = ((BYTE*)inputData + 0x64);
 	//BYTE* pVidMemData = (BYTE*)(inputData + 0x1000);
 
 	// Fixup the texture memory
-	D3DTexture* pTexture = (D3DTexture*)&inputData[48];
+	BYTE* pInputData = ((BYTE*)inputData);
+	D3DTexture* pTexture = (D3DTexture*)&pInputData[48];
 	XGEndianSwapMemory(pTexture, pTexture, XGENDIAN_8IN32, sizeof(DWORD), sizeof(D3DTexture) / sizeof(DWORD));
 
 	// Adjust Base address according to where memory was allocated
@@ -313,16 +306,16 @@ void Convert(BYTE* inputData, int inputSize, std::filesystem::path& outputData)
 	DWORD dwBytesPerBlock = desc.BytesPerBlock;
 
 	// Untile the source texels, if necessary
-	BYTE* pUntiledBits = (BYTE*)D3DAlloc(dwSlicePitch);
+	std::unique_ptr<BYTE[]> pUntiledBits = std::make_unique<BYTE[]>(dwSlicePitch);
 	if (desc.Format & D3DFORMAT_TILED_MASK)
 	{
 		POINT point = { 0 };
 		RECT rect = { 0, 0, dwWidthInBlocks, dwHeightInBlocks };
-		XGUntileSurface(pUntiledBits, dwRowPitch, &point, pVidMemData, dwWidthInBlocks, dwHeightInBlocks, &rect, dwBytesPerBlock);
+		XGUntileSurface(pUntiledBits.get(), dwRowPitch, &point, pVidMemData, dwWidthInBlocks, dwHeightInBlocks, &rect, dwBytesPerBlock);
 	}
 	else
 	{
-		std::memcpy(pUntiledBits, pVidMemData, dwSlicePitch);
+		std::memcpy(pUntiledBits.get(), pVidMemData, dwSlicePitch);
 	}
 
 	// Do the format conversion
@@ -333,10 +326,8 @@ void Convert(BYTE* inputData, int inputSize, std::filesystem::path& outputData)
 		DstFormat = (D3DFORMAT)(((DWORD)DstFormat & ~D3DFORMAT_ENDIAN_MASK) | (GPUENDIAN_NONE << D3DFORMAT_ENDIAN_SHIFT));
 
 		XGCopySurface(pConvertedBits.get(), sizeof(DWORD) * dwWidth, dwWidth, dwHeight,
-			DstFormat, NULL, pUntiledBits, dwRowPitch, SrcFormat, NULL, 0, 0.0f);
+			DstFormat, NULL, pUntiledBits.get(), dwRowPitch, SrcFormat, NULL, 0, 0.0f);
 	}
-
-	D3DFree(pUntiledBits);
 
 	// For convenience when viewing the resulting unbundled textures, let's
 	// clear out any unused channels
@@ -358,9 +349,14 @@ void Convert(BYTE* inputData, int inputSize, std::filesystem::path& outputData)
 		}
 	}
 
-	WriteTGAFile(outputData.string().c_str(), pConvertedBits.get(), dwWidth, dwHeight);
+	if (WriteTGAFile(outputData, pConvertedBits.get(), dwWidth, dwHeight) == S_OK)
+	{
+		printf("File saved to %s \n", outputData);
 
-	printf("File saved to %s \n", outputData.string().c_str());
+		return S_OK;
+	}
+
+	return E_FAIL;
 }
 
 void GetTextureSize(BYTE* inputData, int inputSize, int* outputWidth, int* outputHeight)
@@ -380,49 +376,77 @@ void GetTextureSize(BYTE* inputData, int inputSize, int* outputWidth, int* outpu
 	*outputHeight = desc.Height;
 }
 
-HRESULT ReadXDSFile(const char* strFileName)
+HRESULT CreateXDSBuffer(VOID* data, int* size)
 {
-	std::filesystem::path fileName(strFileName);
-	std::ifstream stream = std::ifstream(fileName, std::ios::binary);
+	if (data == nullptr || sizeof(XDS_RESOURCE) > *size)
+	{
+		printf("ERROR: Failed to process data and size \n");
 
-	stream.seekg(0, std::ios::end);
-	size_t xdsSize = stream.tellg();
-	stream.seekg(0, std::ios::beg);
+		return E_FAIL;
+	}
 
-	std::vector<char> xds = std::vector<char>(sizeof(XDS_RESOURCE) + xdsSize);
-	std::fill(xds.begin(), xds.end(), 0x0);
+	uint8_t sample[0x30] = { 0x0 };
+	if (std::memcmp(data, &sample, 0x30) != 0) // check if memory block is filled with zeros, if not, return
+	{
+		printf("ERROR: Failed to process header block \n");
+
+		return E_FAIL;
+	};
 
 	XDS_RESOURCE header;
+	std::memcpy(data, &header, sizeof(XDS_RESOURCE));
 
-	//std::fill(header.data5, header.data5 + 28, 0x0);
-	std::memcpy(xds.data(), &header, sizeof(XDS_RESOURCE));
+	*size += 0x30; // header in position, not needed but update size
 
-	stream.read(xds.data() + sizeof(XDS_RESOURCE), 0x34);
-	stream.read(xds.data() + sizeof(XDS_RESOURCE) + 0x34, xdsSize - 0x34);
-
-	uint32_t* firt_offset = reinterpret_cast<uint32_t*>(xds.data() + sizeof(XDS_RESOURCE));
-	uint32_t* second_offset = reinterpret_cast<uint32_t*>(xds.data() + 0x34);
+	uint32_t* first_offset = reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(data) + sizeof(XDS_RESOURCE));
+	uint32_t* second_offset = reinterpret_cast<uint32_t*>(reinterpret_cast<char*>(data) + 0x34);
 
 	// check if xds is valid
-	if (*firt_offset != 0x03000000 || *second_offset != 0x01000000)
+	if (*first_offset != 0x03000000 || *second_offset != 0x01000000)
 	{
-		printf("Not a valid XDS file \n");
+		printf("ERROR: Not a valid XDS file \n");
 
 		return E_INVALIDARG;
 	}
 
-	std::filesystem::path file_output = std::filesystem::path(fileName).replace_extension(".tga");
-
-	try
-	{
-		Convert(reinterpret_cast<BYTE*>(xds.data()), xds.size(), file_output);
-	}
-	catch (const std::exception& ex)
-	{
-		printf("%s \n", ex.what());
-
-		return E_ABORT;
-	}
-
 	return S_OK;
+}
+
+HRESULT CreateXDSFile(const char* strFileName, BYTE** oData, int* oSize)
+{
+	FILE* stream = nullptr;
+	if (fopen_s(&stream, strFileName, "rb") == 0)
+	{
+		fseek(stream, SEEK_SET, SEEK_END);
+		size_t iSize = static_cast<size_t>(_ftelli64(stream));
+		*oSize = static_cast<int>(sizeof(XDS_RESOURCE) + iSize);
+		*oData = new BYTE[*oSize];
+		rewind(stream);
+
+		XDS_RESOURCE header;
+		std::memcpy(*oData, &header, sizeof(XDS_RESOURCE));
+
+		fread_s(*oData + sizeof(XDS_RESOURCE), static_cast<size_t>(*oSize), static_cast<size_t>(*oSize), 1, stream);
+
+		uint32_t* first_offset = reinterpret_cast<uint32_t*>(*oData + sizeof(XDS_RESOURCE));
+		uint32_t* second_offset = reinterpret_cast<uint32_t*>(*oData + 0x34);
+
+		// check if xds is valid
+		if (*first_offset != 0x03000000 || *second_offset != 0x01000000)
+		{
+			printf("ERROR: Not a valid XDS file \n");
+
+			return E_INVALIDARG;
+		}
+
+		return S_OK;
+	}
+
+	return E_FAIL;
+}
+
+VOID ReleaseXDS(VOID* data)
+{
+	delete[] data;
+	data = nullptr;
 }
